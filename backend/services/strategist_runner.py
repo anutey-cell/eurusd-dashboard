@@ -1028,15 +1028,7 @@ def _maybe_fire_kz_magnet_alert(db: Session, verdict: dict) -> None:
     try:
         from services.kz_magnet_strategy import scan_for_magnet
 
-        # ATR from verdict diagnostics if available
-        diag = verdict.get("diagnostics") or {}
-        atr_h1 = float(diag.get("atr_h1") or 20.0)
-
-        # News clear check
-        mc = verdict.get("macro_context") or {}
-        news_clear = (mc.get("news_risk", "CLEAR") == "CLEAR")
-
-        setup = scan_for_magnet(atr_h1=atr_h1, news_clear=news_clear)
+        _, setup = scan_for_magnet(verdict)
         if setup is None:
             return
 
@@ -1073,26 +1065,24 @@ def _format_kz_magnet_message(setup, verdict: dict) -> str:
     if setup.tp2:
         tp2_line = f"TP2 (VWAP):  ${setup.tp2:.2f}  ·  RR {setup.rr_tp2:.2f}\n"
     return (
-        f"🧲 KZ MAGNET — {setup.direction}\n"
+        f"🧲 KZ MAGNET WATCH — {setup.direction}\n"
         f"━━━━━━━━━━━━━━━━━━━━━\n"
         f"{icon} {setup.prior_kz} → {setup.target_kz}\n"
-        f"Expected touch rate: {setup.expected_touch:.0f}%\n"
+        f"Historical POC touch during the whole session: {setup.expected_touch:.0f}%\n"
         f"\n"
         f"Prior KZ POC:  ${setup.prior_poc:.2f}  ← magnet target\n"
-        f"Current price: ${setup.current_price:.2f}\n"
         f"Distance:      {abs(setup.distance_pts):.1f} pts  ({setup.distance_atr:.1f}× ATR)\n"
         f"\n"
         f"Flux bias:     {setup.flux_bias:+.2f}  ({setup.flux_label})\n"
         f"\n"
-        f"Entry:      ${setup.entry:.2f}\n"
+        f"Entry reference (M15 close, {setup.trigger_time:%H:%M} UTC): ${setup.entry:.2f}\n"
         f"SL:         ${setup.sl:.2f}  ({setup.risk_pts:.1f}pt risk)\n"
+        f"Stop reference: {setup.stop_reference} at ${setup.stop_reference_price:.2f}\n"
         f"TP1 (POC):  ${setup.tp1:.2f}  ·  RR {setup.rr_tp1:.2f}\n"
         f"{tp2_line}"
         f"\n"
         f"Mandate:    {mandate_state}\n"
-        f"⚠ Signal-only. No MT5 execution. Operator judgement.\n"
-        f"   Backtest edge: prior-KZ POC magnetizes next-KZ price\n"
-        f"   {setup.expected_touch:.0f}% of the time (n=55 weekdays)."
+        f"Research watch. Entry and targets are for paper tracking."
     )
 
 
