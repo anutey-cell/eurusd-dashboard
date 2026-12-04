@@ -48,6 +48,9 @@ services:
       - PREDATOR_EXPANSION_ENABLED=false
       - VP_TRAP_AUTO_EXECUTE=false
 
+      # Keep Predator observations available for research and mute its Telegram alerts.
+      - PREDATOR_TELEGRAM_ENABLED=false
+
       # Cloud continuity must work even when the Windows/MT5 bridge is offline.
       # Explicit compose value overrides the provider module's conservative
       # default and permits anonymous OANDA:XAUUSD retrieval via tvDatafeed.
