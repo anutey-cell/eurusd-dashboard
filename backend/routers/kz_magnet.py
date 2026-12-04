@@ -8,8 +8,7 @@ KZ Magnet strategy endpoints.
 from __future__ import annotations
 
 import logging
-from datetime import datetime, timezone
-from typing import Optional
+from datetime import timezone
 
 from fastapi import APIRouter, HTTPException, Query
 
@@ -36,9 +35,12 @@ def get_status() -> APIResponse:
     return APIResponse(data={
         "enabled":              getattr(settings, "kz_magnet_enabled", False),
         "telegram_alerts":      getattr(settings, "kz_magnet_telegram_alerts", True),
+        "alert_type":           "research_watch",
         "min_distance_atr":     getattr(settings, "kz_magnet_min_distance_atr", 0.6),
         "max_va_width_atr":     getattr(settings, "kz_magnet_max_va_width_atr", 2.0),
         "alert_cooldown_s":     getattr(settings, "kz_magnet_alert_cooldown_s", 1800),
+        "entry_rule":           "Completed M15 close inside the prior session range, before its POC is touched",
+        "stop_rule":            "Beyond the prior session or rejection extreme, plus 0.15 of closed H1 ATR(14)",
         "magnet_chains":        chains,
     }, source="kz_magnet:status")
 
@@ -51,23 +53,10 @@ def get_current_setup() -> APIResponse:
     Uses current M15 candles + ATR estimate. Read-only — never sends an
     alert, never persists. Purely for dashboard consumption.
     """
+    from services.background_scheduler import get_last_strategist_verdict
     from services.kz_magnet_strategy import scan_for_magnet
-    from data.candles import get_candles
     try:
-        # Get a rough ATR
-        h1 = get_candles(interval="H1", limit=30, pair="xauusd")
-        atr = 20.0
-        if h1 and h1.candles and len(h1.candles) > 14:
-            highs = [b.high for b in h1.candles]
-            lows  = [b.low  for b in h1.candles]
-            closes = [b.close for b in h1.candles]
-            trs = []
-            for i in range(1, len(closes)):
-                trs.append(max(highs[i] - lows[i],
-                                abs(highs[i] - closes[i-1]),
-                                abs(lows[i] - closes[i-1])))
-            atr = round(sum(trs[-14:]) / 14, 2)
-        setup = scan_for_magnet(atr_h1=atr, news_clear=True)
+        atr, setup = scan_for_magnet(get_last_strategist_verdict())
         return APIResponse(data={
             "atr_h1": atr,
             "setup":  setup.to_dict() if setup else None,

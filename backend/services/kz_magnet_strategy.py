@@ -23,20 +23,21 @@ The strategy fires at the START of the target killzone if:
   4. News clear, weekend gate respected
 
 Trade plan:
-  Entry: current price
-  SL:    beyond the prior KZ's session extreme on the side away from POC
-         + 0.15 × ATR buffer
+  Entry: latest completed M15 close inside the prior range, before the first
+         touch of its POC. A break outside the range must close back inside.
+  SL:    beyond the outermost prior-session or rejection extreme, with a
+         0.15 × completed hourly ATR buffer.
   TP1:   prior KZ POC (the magnet)
   TP2:   VWAP (secondary magnet, computed from prior KZ)
 
-Independent module. Does NOT touch mandate, momentum, VP Trap, or any
-other engine. Config-toggled off by default until validation.
+Independent, signal-only research watches.
 """
 from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, asdict
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from math import isfinite
 from typing import Optional
 
 log = logging.getLogger(__name__)
@@ -56,6 +57,8 @@ MAGNET_CHAINS = [
 # Only trigger in the FIRST N minutes of the target KZ — otherwise the
 # opportunity has passed as price moves further
 TARGET_KZ_TRIGGER_WINDOW_MIN = 45
+M15 = timedelta(minutes=15)
+H1 = timedelta(hours=1)
 
 
 # ── Data classes ────────────────────────────────────────────────────────────
@@ -85,6 +88,8 @@ class MagnetSetup:
     expected_touch: float          # from backtest
     trigger_time:   datetime
     reason:         str
+    stop_reference: str
+    stop_reference_price: float
 
     def to_dict(self) -> dict:
         d = asdict(self)
@@ -94,30 +99,20 @@ class MagnetSetup:
 
 # ── KZ bar filtering ────────────────────────────────────────────────────────
 
-def _bars_in_utc_window(bars: list, day_utc,
-                        hour_lo: int, hour_hi: int) -> list:
-    """M15 bars within [hour_lo, hour_hi) UTC on day_utc."""
-    if not bars:
+def _utc(t: datetime) -> datetime:
+    return t.astimezone(timezone.utc) if t.tzinfo else t.replace(tzinfo=timezone.utc)
+
+
+def _completed_m15(candles: list, start: datetime, end: datetime) -> list:
+    """Completed M15 bars in the window, in timestamp order."""
+    count = (end - start) // M15
+    last_close = start + count * M15
+    bars = sorted((b for b in candles if start <= _utc(b.time) < last_close),
+                  key=lambda b: _utc(b.time))
+    # A gap can conceal a sweep or a target touch and makes the stop unreliable.
+    if len(bars) != count or any(_utc(bar.time) != start + i * M15 for i, bar in enumerate(bars)):
         return []
-    start = datetime(day_utc.year, day_utc.month, day_utc.day,
-                     hour_lo, tzinfo=timezone.utc)
-    end   = datetime(day_utc.year, day_utc.month, day_utc.day,
-                     hour_hi, tzinfo=timezone.utc)
-    out = []
-    for c in bars:
-        t = c.time if c.time.tzinfo else c.time.replace(tzinfo=timezone.utc)
-        t = t.astimezone(timezone.utc)
-        if start <= t < end:
-            out.append(c)
-    return out
-
-
-def _current_kz_bars(candles_m15: list, now: datetime,
-                     hour_lo: int, hour_hi: int) -> list:
-    """Bars in the current KZ up to `now`."""
-    today = now.date()
-    return [c for c in _bars_in_utc_window(candles_m15, today, hour_lo, hour_hi)
-            if (c.time if c.time.tzinfo else c.time.replace(tzinfo=timezone.utc)) <= now]
+    return bars
 
 
 # ── Main detector ───────────────────────────────────────────────────────────
@@ -125,7 +120,7 @@ def _current_kz_bars(candles_m15: list, now: datetime,
 def detect_kz_magnet(
     candles_m15:      list,
     now:              Optional[datetime] = None,
-    atr_h1:           float = 20.0,
+    atr_h1:           Optional[float] = None,
     min_distance_atr: float = 0.6,        # ≥ 0.6×ATR from POC to trigger
     max_va_width_atr: float = 2.0,        # skip if prior KZ VA too wide (unreliable POC)
     news_clear:       bool  = True,
@@ -141,12 +136,11 @@ def detect_kz_magnet(
         compute_vppp_flux, flux_supports_direction,
     )
 
-    if not candles_m15 or not news_clear:
+    if not candles_m15 or not news_clear or atr_h1 is None or not isfinite(atr_h1) or atr_h1 <= 0:
         return None
     if now is None:
         now = datetime.now(timezone.utc)
-    if now.tzinfo is None:
-        now = now.replace(tzinfo=timezone.utc)
+    now = _utc(now)
 
     current_hour = now.hour
     today = now.date()
@@ -158,12 +152,15 @@ def detect_kz_magnet(
         # Compute minutes-into-target-KZ
         target_start = datetime(today.year, today.month, today.day,
                                  t_lo, tzinfo=timezone.utc)
-        minutes_in = (now - target_start).total_seconds() / 60.0
+        minutes_in = (now - target_start) // timedelta(minutes=1)
+        # Evaluate each completed bar, including the one closing at minute 45,
+        # on the first scheduler tick after its close.
         if minutes_in > TARGET_KZ_TRIGGER_WINDOW_MIN:
             continue
 
         # Get prior-KZ bars for the SAME day (or previous if target opens at 0)
-        prior_bars = _bars_in_utc_window(candles_m15, today, p_lo, p_hi)
+        prior_bars = _completed_m15(candles_m15, target_start.replace(hour=p_lo),
+                                   target_start.replace(hour=p_hi))
         if len(prior_bars) < 8:
             continue
 
@@ -177,14 +174,19 @@ def detect_kz_magnet(
             # Prior VA too wide — POC is unreliable as magnet
             continue
 
-        # Current price = last available M15 close (should be inside target KZ)
-        current_bars = _current_kz_bars(candles_m15, now, t_lo, t_hi)
+        # Price and the rejection extreme must both be known at entry.
+        current_bars = _completed_m15(candles_m15, target_start, now)
         if not current_bars:
             continue
-        current_price = current_bars[-1].close
+        current_price = round(current_bars[-1].close, 2)
+        if not vppp.session_low < current_price < vppp.session_high:
+            continue
+        tp1 = round(vppp.poc, 2)
+        if any(b.low <= tp1 <= b.high for b in current_bars):
+            continue
 
-        distance_pts = current_price - vppp.poc
-        distance_atr = abs(distance_pts) / max(1.0, atr_h1)
+        distance_pts = current_price - tp1
+        distance_atr = abs(distance_pts) / atr_h1
         if distance_atr < min_distance_atr:
             # Too close to POC — magnet already spent
             continue
@@ -195,25 +197,31 @@ def detect_kz_magnet(
         buffer = atr_h1 * 0.15
 
         if direction == "SELL":
-            sl = round(vppp.session_high + buffer, 2)
+            prior_extreme = vppp.session_high
+            anchor = max(prior_extreme, max(b.high for b in current_bars))
+            sl = round(anchor + buffer, 2)
+            risk, reward = sl - entry, entry - tp1
+            reference = "rejection high" if anchor > prior_extreme else "prior session high"
         else:
-            sl = round(vppp.session_low - buffer, 2)
+            prior_extreme = vppp.session_low
+            anchor = min(prior_extreme, min(b.low for b in current_bars))
+            sl = round(anchor - buffer, 2)
+            risk, reward = entry - sl, tp1 - entry
+            reference = "rejection low" if anchor < prior_extreme else "prior session low"
 
-        risk = abs(entry - sl)
-        if risk <= 0:
+        # Compare signed, tick-rounded distances before rounding displayed R.
+        risk, reward = round(risk, 2), round(reward, 2)
+        if not (isfinite(risk) and isfinite(reward) and 0 < risk <= reward):
             continue
 
         # TP1 = POC magnet; TP2 = VWAP if it exists and is further along the path
-        tp1 = round(vppp.poc, 2)
         tp2 = None
-        if vppp.pp:
-            # Only use VWAP as TP2 if it's on the same side as POC relative to entry
-            if direction == "SELL" and vppp.pp < entry and vppp.pp <= tp1:
-                tp2 = round(vppp.pp, 2)
-            elif direction == "BUY" and vppp.pp > entry and vppp.pp >= tp1:
-                tp2 = round(vppp.pp, 2)
+        if vppp.pp and isfinite(vppp.pp):
+            vwap = round(vppp.pp, 2)
+            if (direction == "SELL" and vwap < tp1) or (direction == "BUY" and vwap > tp1):
+                tp2 = vwap
 
-        rr_tp1 = round(abs(tp1 - entry) / risk, 2)
+        rr_tp1 = round(reward / risk, 2)
         rr_tp2 = round(abs(tp2 - entry) / risk, 2) if tp2 else 0.0
 
         # Flux check — permissive (doesn't require flux to actively support,
@@ -222,10 +230,6 @@ def detect_kz_magnet(
 
         if not flux_ok:
             # Flux strongly opposes the magnet play — skip
-            continue
-
-        # Minimum RR gate
-        if rr_tp1 < 1.0:
             continue
 
         return MagnetSetup(
@@ -250,12 +254,14 @@ def detect_kz_magnet(
             flux_label=vppp.flux_label,
             flux_supports=flux_ok,
             expected_touch=expected_touch,
-            trigger_time=now,
+            trigger_time=_utc(current_bars[-1].time) + M15,
+            stop_reference=reference,
+            stop_reference_price=round(anchor, 2),
             reason=(
                 f"{prior_name} POC ${vppp.poc:.2f} · price ${current_price:.2f} "
                 f"({distance_atr:.1f}× ATR away) · "
                 f"flux {vppp.flux_label} ({vppp.flux_bias:+.2f}) · "
-                f"expected magnet {expected_touch:.0f}%"
+                f"historical whole-session POC touch {expected_touch:.0f}%"
             ),
         )
 
@@ -264,16 +270,42 @@ def detect_kz_magnet(
 
 # ── Convenience wrapper for live use ────────────────────────────────────────
 
-def scan_for_magnet(atr_h1: float = 20.0,
-                    news_clear: bool = True) -> Optional[MagnetSetup]:
-    """Fetch fresh M15 candles and run the detector. For runner use."""
+def completed_hourly_atr(candles: list, now: datetime) -> Optional[float]:
+    """Same 14 true ranges for the Telegram plan, dashboard and replay."""
+    from services.strategist import _atr
+
+    last_hour = _utc(now).replace(minute=0, second=0, microsecond=0) - H1
+    bars = sorted((b for b in candles if _utc(b.time) <= last_hour), key=lambda b: _utc(b.time))[-15:]
+    if (len(bars) != 15 or _utc(bars[-1].time) != last_hour
+            or len({_utc(b.time) for b in bars}) != 15):
+        return None
+    atr = _atr([b.high for b in bars], [b.low for b in bars], [b.close for b in bars])
+    return atr if isfinite(atr) and atr > 0 else None
+
+
+def scan_for_magnet(
+    verdict: Optional[dict], *, now: Optional[datetime] = None,
+) -> tuple[Optional[float], Optional[MagnetSetup]]:
+    """Read-only scan shared by the scheduler and dashboard."""
+    from config import settings
+    from data.candles import get_candles
+
+    now = _utc(now or datetime.now(timezone.utc))
+    atr = None
     try:
-        from data.candles import get_candles
-        resp = get_candles(interval="M15", limit=200, pair="xauusd")
-        candles = resp.candles if resp and resp.candles else []
-        if not candles:
-            return None
-        return detect_kz_magnet(candles, atr_h1=atr_h1, news_clear=news_clear)
+        hourly = get_candles(interval="H1", limit=30, pair="xauusd")
+        if hourly.source.removesuffix("-cached") not in {"mt5", "tradingview"}:
+            return None, None
+        atr = completed_hourly_atr(hourly.candles, now)
+        news_risk = ((verdict or {}).get("macro_context") or {}).get("news_risk")
+        if atr is None or news_risk != "CLEAR":
+            return atr, None
+        m15 = get_candles(interval="M15", limit=200, pair="xauusd")
+        if m15.source.removesuffix("-cached") not in {"mt5", "tradingview"}:
+            return atr, None
+        return atr, detect_kz_magnet(m15.candles, now=now, atr_h1=atr,
+                                     min_distance_atr=settings.kz_magnet_min_distance_atr,
+                                     max_va_width_atr=settings.kz_magnet_max_va_width_atr)
     except Exception as exc:
         log.warning("[kz_magnet] scan failed: %s", exc)
-        return None
+        return atr, None
