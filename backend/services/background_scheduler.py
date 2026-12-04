@@ -743,7 +743,7 @@ def _run_predator_iteration():
     import time as _time
     import hashlib as _hashlib
     from config import settings
-    from database import SessionLocal
+    from database import db_session
     from services.predator_engine import (
         evaluate, format_telegram_alert, format_telegram_invalidated,
         format_predator_execution_summary, _EXTENSION_LIMIT,
@@ -770,7 +770,7 @@ def _run_predator_iteration():
         bucket = round(sig.entry / 5.0) * 5
         return f"{sig.archetype}|{sig.direction}|{bucket}"
 
-    with SessionLocal() as db:
+    with db_session() as db:
         # Fresh regime + reference-level context for Telegram formatting
         try:
             from services.regime_detector import classify_current_regime

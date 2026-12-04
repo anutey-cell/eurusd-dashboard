@@ -12,7 +12,8 @@ Sole path from internal PREDATOR strategy events to Telegram. Enforces:
     combination cannot be sent twice, even across container restarts.
   * Fail-closed actionability gate — missing entry / stop / target /
     RR / confirmation / freshness → silent.
-  * Architecture mode switch (legacy | shadow | gateway) governs behaviour:
+  * Disabling Predator Telegram keeps observations in shadow mode.
+  * With Telegram enabled, the architecture switch governs behaviour:
       - legacy  → gateway does nothing, existing direct-send paths run
       - shadow  → gateway records what it WOULD do; existing paths still send
       - gateway → gateway is the only sender; direct-send paths become no-op
@@ -42,6 +43,12 @@ _LIFECYCLE_ELIGIBLE_STATES = frozenset({
     "TP1_SENT", "TP2_SENT", "TP3_SENT",
     "BREAKEVEN_SENT", "TRAILING_SENT",
 })
+
+
+def effective_architecture_mode(settings) -> str:
+    if not getattr(settings, "predator_telegram_enabled", False):
+        return "shadow"
+    return getattr(settings, "predator_notification_architecture", "shadow")
 
 
 def _hash_message(text: str) -> str:
@@ -200,7 +207,7 @@ def route_signal(
         from config import settings as _settings
         settings = _settings
 
-    mode           = getattr(settings, "predator_notification_architecture", "shadow")
+    mode           = effective_architecture_mode(settings)
     min_rr         = float(getattr(settings, "predator_notification_min_rr", 1.2))
     bucket_pts     = float(getattr(settings, "predator_setup_price_bucket", 5.0))
     max_bar_age    = int(getattr(settings, "predator_notification_max_bar_age_min", 15))
@@ -389,7 +396,7 @@ def route_invalidation(
     if settings is None:
         from config import settings as _settings
         settings = _settings
-    mode = getattr(settings, "predator_notification_architecture", "shadow")
+    mode = effective_architecture_mode(settings)
     now_utc = datetime.now(timezone.utc)
 
     setup = db.query(PredatorSetup).filter(

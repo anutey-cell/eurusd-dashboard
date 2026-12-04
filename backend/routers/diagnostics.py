@@ -1699,9 +1699,13 @@ def diag_predator_notifications(
       - decision_breakdown: {SENT/SUPPRESSED/WOULD_SEND/WOULD_SUPPRESS: count}
       - msg_type_breakdown: {ACTIONABLE/INVALIDATION/...: count}
     """
-    from services.predator_notification_gateway import notification_metrics
+    from services.predator_notification_gateway import (
+        effective_architecture_mode, notification_metrics,
+    )
     metrics = notification_metrics(db, hours=hours)
     from config import settings as _cfg
+    metrics["telegram_enabled"] = _cfg.predator_telegram_enabled
+    metrics["effective_architecture_mode"] = effective_architecture_mode(_cfg)
     metrics["current_architecture_mode"] = getattr(
         _cfg, "predator_notification_architecture", "unknown"
     )

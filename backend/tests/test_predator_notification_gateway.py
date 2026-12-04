@@ -11,7 +11,7 @@ import sys
 from dataclasses import dataclass, field
 from datetime import datetime, timezone, timedelta
 from typing import Optional
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -42,7 +42,9 @@ def db():
 
 
 class FakeSettings:
-    def __init__(self, mode="gateway", min_rr=1.2, bucket=5.0, max_bar_age=15):
+    def __init__(self, mode="gateway", min_rr=1.2, bucket=5.0, max_bar_age=15,
+                 telegram_enabled=True):
+        self.predator_telegram_enabled = telegram_enabled
         self.predator_notification_architecture = mode
         self.predator_notification_mode = "ACTIONABLE_ONLY"
         self.predator_notification_min_rr = min_rr
@@ -81,6 +83,70 @@ def _inv_builder(setup, reason):
 # ─────────────────────────────────────────────────────────────────────────────
 # Must NOT send
 # ─────────────────────────────────────────────────────────────────────────────
+
+@pytest.mark.parametrize("mode", ["legacy", "shadow", "gateway"])
+def test_muted_predator_only_records_shadow_decisions(db, mode):
+    settings = FakeSettings(mode=mode, telegram_enabled=False)
+    builder = Mock()
+    with patch.object(gateway, "_send_via_telegram") as send:
+        fire = gateway.route_signal(db, FakeSignal(state="FIRE"), key_level=4430.0,
+                                    message_builder=builder, settings=settings)
+        setup = db.query(PredatorSetup).one()
+        assert fire["would_send"] and not fire["sent"]
+        assert setup.notification_state == "NOT_SENT"
+        assert setup.shadow_notification_state == "ACTIONABLE_SENT"
+
+        # A setup delivered before the mute must also stop sending lifecycle alerts.
+        setup.notification_state = "ACTIONABLE_SENT"
+        invalidation = gateway.route_invalidation(
+            db, setup_id=setup.setup_id, reason_text="expired",
+            message_builder=builder, settings=settings,
+        )
+        assert not invalidation["sent"]
+        assert setup.notification_state == "ACTIONABLE_SENT"
+        assert setup.shadow_notification_state == "INVALIDATED_SENT"
+        builder.assert_not_called()
+        send.assert_not_called()
+    events = db.query(PredatorNotificationEvent).order_by(PredatorNotificationEvent.id)
+    assert [(e.architecture_mode, e.decision) for e in events] == [
+        ("shadow", "WOULD_SEND"), ("shadow", "WOULD_SEND"),
+    ]
+
+
+def test_muted_scheduler_persists_watch_and_expiry_without_legacy_telegram(db, monkeypatch):
+    import database
+    from config import settings
+    from services import background_scheduler as scheduler, predator_engine, strategist_runner
+
+    monkeypatch.setattr(database, "SessionLocal", sessionmaker(bind=db.bind, autoflush=False))
+    monkeypatch.setattr(settings, "predator_telegram_enabled", False)
+    monkeypatch.setattr(settings, "predator_notification_architecture", "shadow")
+    monkeypatch.setattr(scheduler, "_PREDATOR_SEEN", {})
+    monkeypatch.setattr(scheduler, "_PREDATOR_ARMED_TRACKING", {})
+    monkeypatch.setattr(scheduler, "_PREDATOR_ARMED_TELEGRAM_LAST", {})
+    monkeypatch.setattr(scheduler, "_PREDATOR_ARMED_STALE_S", 0)
+    signal = FakeSignal(state="ARMED", archetype="APPROACHING_LEVEL")
+    signal.fingerprint = "armed-bar"
+    monkeypatch.setattr(predator_engine, "evaluate", Mock(side_effect=[[signal], []]))
+    monkeypatch.setattr(predator_engine, "format_telegram_alert", Mock(return_value="armed"))
+    monkeypatch.setattr(predator_engine, "format_telegram_invalidated", Mock(return_value="expired"))
+    with (
+        patch.object(strategist_runner, "_send_plain") as legacy_send,
+        patch.object(gateway, "_send_via_telegram") as gateway_send,
+    ):
+        scheduler._run_predator_iteration()
+        # An alert queued for expiry may have been announced before the mute.
+        key, = scheduler._PREDATOR_ARMED_TRACKING
+        scheduler._PREDATOR_ARMED_TELEGRAM_LAST[key] = 1
+        scheduler._run_predator_iteration()
+        legacy_send.assert_not_called()
+        gateway_send.assert_not_called()
+    assert db.query(PredatorSetup).one().internal_state == "INVALIDATED"
+    events = db.query(PredatorNotificationEvent).order_by(PredatorNotificationEvent.id)
+    assert [(e.msg_type, e.decision) for e in events] == [
+        ("ACTIONABLE", "WOULD_SUPPRESS"), ("INVALIDATION", "WOULD_SUPPRESS"),
+    ]
+
 
 def test_1_approaching_level_no_send(db):
     """ARMED signal → gateway must not send."""
